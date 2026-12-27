@@ -208,6 +208,8 @@ function render(s) {
   $('optDns').checked = !!c.dnsCheck;
   $('optDomains').checked = !!c.cnDomainList;
   $('optFailOpen').checked = !!c.failOpen;
+  const optUnknown = $('optUnknown');
+  if (optUnknown) optUnknown.checked = c.unknownPolicy !== 'proxy';
 
   $('ruleCount').textContent = (c.forceDirect || []).length + (c.forceProxy || []).length;
   renderChips('directChips', c.forceDirect, 'direct');
@@ -368,12 +370,15 @@ async function loadRoute() {
   }
   bar.title = host ? (host + ' · ' + (d.via || '') + (d.detail ? ' · ' + d.detail : '')) : '';
 
-  // 判定可解释：明确告诉用户「当前页面因为什么走了这条路」
+  // 判定可解释：明确告诉用户「解析到哪个 IP、因此走了哪条路」
   const whyBox = $('routeWhy'), whyText = $('routeWhyText');
   if (whyBox && whyText) {
     if (host && d.via) {
       const verdict = dec === 'direct' ? '直连' : '走代理';
-      whyText.textContent = host + ' → ' + verdict + '：' + d.via;
+      const ips = (r && r.ips) || [];
+      const ipTxt = ips.length ? '（IP ' + ips.slice(0, 2).join(' / ') + (ips.length > 2 ? ' 等' : '') + '）' : '';
+      whyText.textContent = host + ipTxt + ' → ' + verdict + '：' + d.via +
+        (d.detail && d.detail.indexOf(host) < 0 ? ' · ' + d.detail : '');
       whyBox.hidden = false;
     } else {
       whyBox.hidden = true;
@@ -653,6 +658,10 @@ $('proxyPort').addEventListener('change', (e) => {
 $('optDns').addEventListener('change', (e) => save({ dnsCheck: e.target.checked }));
 $('optDomains').addEventListener('change', (e) => save({ cnDomainList: e.target.checked }));
 $('optFailOpen').addEventListener('change', (e) => save({ failOpen: e.target.checked }));
+const optUnknownEl = $('optUnknown');
+if (optUnknownEl) {
+  optUnknownEl.addEventListener('change', (e) => save({ unknownPolicy: e.target.checked ? 'direct' : 'proxy' }));
+}
 $('retryBtn').addEventListener('click', retryNow);
 const updateRulesBtn = $('updateRulesBtn');
 if (updateRulesBtn) updateRulesBtn.addEventListener('click', async () => {

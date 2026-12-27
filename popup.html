@@ -203,15 +203,16 @@
     <!-- ── Advanced ─────────────────────────────────────────── -->
     <details class="block fold glass spotlight" id="advancedFold">
       <summary class="section-label fold-summary">高级选项 <span class="fold-caret">⌄</span></summary>
-      <label class="opt"><input id="optDns" type="checkbox"><span class="opt-box"></span><span><b>DNS 解析判定</b><small>解析域名 IP，命中中国网段即直连</small></span></label>
+      <label class="opt"><input id="optDns" type="checkbox"><span class="opt-box"></span><span><b>IP 归属判定</b><small>先解析域名真实 IP，属中国网段就直连</small></span></label>
+      <label class="opt"><input id="optUnknown" type="checkbox"><span class="opt-box"></span><span><b>解析不出时默认直连</b><small>新开的国内站点不会被误丢进代理</small></span></label>
       <label class="opt"><input id="optDomains" type="checkbox"><span class="opt-box"></span><span><b>内置中国域名库</b><small>.cn 后缀 + 常用中国站点，优先直连</small></span></label>
       <label class="opt"><input id="optFailOpen" type="checkbox"><span class="opt-box"></span><span><b>代理离线自动直连</b><small>Clash 没开也不会断网</small></span></label>
     </details>
 
     <div class="app-tail"></div>
     <footer class="footer">
-      <span>数据源：APNIC · 2026-11-21</span>
-      <span id="versionTag">v1.9.2</span>
+      <span>数据源：APNIC + 实时 IP 归属</span>
+      <span id="versionTag">v2.0.0</span>
     </footer>
   </div>
 

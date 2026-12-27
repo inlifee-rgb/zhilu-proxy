@@ -89,6 +89,21 @@ let fetchStub = async (url) => {
     }
     return { ok: true, status: 400, text: async () => '' }; // GET / 返回 400 也算活着
   }
+  // DoH 桩（AliDNS / DNSPod / Cloudflare 的 JSON 接口）：给「IP 归属判定」供数据
+  if (u.indexOf('/resolve?name=') >= 0 || u.indexOf('/dns-query?name=') >= 0) {
+    const name = decodeURIComponent((u.match(/[?&]name=([^&]+)/) || [, ''])[1]).toLowerCase();
+    const table = {
+      'new-cn-site.example': { ips: ['110.242.68.66'] },                          // 新开的国内站点
+      'overseas-site.example': { ips: ['93.184.216.34'] },                        // 真境外
+      'cdn-fronted.example': { ips: ['93.184.216.34'], cnames: ['x.kunlun.com'] },// 境外 IP + 国内 CDN
+      'no-dns.example': { ips: [] }                                               // 解析不出来
+    };
+    const it = table[name] || { ips: [] };
+    const answer = [];
+    (it.cnames || []).forEach((c) => answer.push({ name: name + '.', type: 5, data: c + '.' }));
+    (it.ips || []).forEach((ip) => answer.push({ name: name + '.', type: 1, data: ip }));
+    return { ok: true, status: 200, json: async () => ({ Status: 0, Answer: answer }) };
+  }
   throw new Error('stubbed offline');
 };
 const ctx = {
@@ -124,7 +139,9 @@ const dns = {
 };
 dns[dns['v6.example']] = dns['v6.example']; // IP 字面量：Chrome 的 dnsResolve 会原样返回
 let dnsCalls = 0;
-const pacCtx = { dnsResolve: (h) => { dnsCalls++; return dns[h] || '8.8.8.8'; } };
+// dnsResolve 对未收录域名返回 null —— 模拟 Chrome 解析失败/被策略禁用的情况：
+// v2.0 起这种情况必须走「未知归属 → 默认直连」，而不是旧版的「未知即代理」。
+const pacCtx = { dnsResolve: (h) => { dnsCalls++; return (h in dns) ? dns[h] : null; } };
 vm.createContext(pacCtx);
 vm.runInContext(pac, pacCtx);
 const decide = (url, host) => pacCtx.FindProxyForURL(url, host);
@@ -142,7 +159,8 @@ const cases = [
   ['192.168.1.9', 'DIRECT', '内网地址'],
   ['www.google.com', 'PROXY 127.0.0.1:7897', '海外域名走代理'],
   ['github.com', 'PROXY 127.0.0.1:7897', '海外 IP 走代理'],
-  ['netflix.com', 'PROXY 127.0.0.1:7897', '自定义强制代理']
+  ['netflix.com', 'PROXY 127.0.0.1:7897', '自定义强制代理'],
+  ['brand-new-cn.example', 'DIRECT', '解析不出归属→默认直连(v2.0)']
 ];
 
 let fail = 0;
@@ -158,6 +176,31 @@ const before = dnsCalls;
 decide('https://gov.cn/', 'gov.cn');
 if (dnsCalls !== before) { console.log('FAIL  .cn 域名不应触发 DNS 查询'); fail++; }
 else console.log('PASS  .cn 域名在 DNS 之前命中，未触发查询');
+
+// ── v2.0 IP 归属优先：缓存结论必须压过 dnsResolve / 未知兜底策略 ──────────
+{
+  vm.runInContext("HOSTMAP['cache-cn.example'] = { d: 1, r: 'IP 110.242.68.66 属中国网段', t: Date.now() };", ctx);
+  vm.runInContext("HOSTMAP['cache-os.example'] = { d: 0, r: 'IP 93.184.216.34 在境外', t: Date.now() };", ctx);
+  const pacHm = vm.runInContext('buildPac(' + JSON.stringify(cfg) + ')', ctx);
+  const c2 = { dnsResolve: () => '93.184.216.34' };   // 故意让 dnsResolve 说境外
+  vm.createContext(c2); vm.runInContext(pacHm, c2);
+  const a = c2.FindProxyForURL('https://cache-cn.example/', 'cache-cn.example');
+  const b = c2.FindProxyForURL('https://cache-os.example/', 'cache-os.example');
+  const c3 = { dnsResolve: () => '110.242.68.66' };    // 故意让 dnsResolve 说境内
+  vm.createContext(c3); vm.runInContext(pacHm, c3);
+  const c = c3.FindProxyForURL('https://cache-os.example/', 'cache-os.example');
+  let ok = a === 'DIRECT' && b === 'PROXY 127.0.0.1:7897' && c === 'PROXY 127.0.0.1:7897';
+  if (!ok) { console.log(`FAIL  缓存结论未生效: cn=${a} os=${b} os(withCNdns)=${c}`); fail++; }
+  else console.log('PASS  已解析结论优先 (CN缓存→DIRECT · 境外缓存→PROXY，均压过 dnsResolve)');
+
+  // 未知域名兜底策略：默认直连；改成 proxy 后必须走代理
+  const pacP = vm.runInContext('buildPac(' + JSON.stringify(Object.assign({}, cfg, { unknownPolicy: 'proxy' })) + ')', ctx);
+  const c4 = { dnsResolve: () => null };
+  vm.createContext(c4); vm.runInContext(pacP, c4);
+  const d = c4.FindProxyForURL('https://no-idea.example/', 'no-idea.example');
+  if (d !== 'PROXY 127.0.0.1:7897') { console.log('FAIL  unknownPolicy=proxy 时未走代理: ' + d); fail++; }
+  else console.log('PASS  unknownPolicy 可切换 (未知域名→代理)');
+}
 
 // 真实走一遍 apply()/get()，严格校验签名：无 scope + 有 details + 有 callback
 (async () => {
@@ -199,13 +242,20 @@ else console.log('PASS  .cn 域名在 DNS 之前命中，未触发查询');
 
     // 当前页面路由判定：与 PAC 同规则，回答「这个页面走直连还是代理」
     const classify = (h, c) => vm.runInContext('classifyHost(' + JSON.stringify(h) + ',' + JSON.stringify(c) + ')', ctx);
-    const smartCfg = Object.assign({}, cfg, { mode: 'smart', enabled: true, cnDomainList: true, dnsCheck: true });
+    const smartCfg = Object.assign({}, cfg, { mode: 'smart', enabled: true, cnDomainList: true, dnsCheck: true, unknownPolicy: 'direct' });
+    // 模拟「已用 DoH 解析过」的结论缓存
+    vm.runInContext("HOSTMAP['google.com'] = { d: 0, r: 'IP 142.250.72.142 在境外', t: Date.now() };", ctx);
+    vm.runInContext("HOSTMAP['github.com'] = { d: 0, r: 'IP 140.82.114.4 在境外', t: Date.now() };", ctx);
+    vm.runInContext("HOSTMAP['www.google.com'] = { d: 0, r: 'IP 142.250.72.142 在境外', t: Date.now() };", ctx);
+    vm.runInContext("HOSTMAP['cache-cn.example'] = { d: 1, r: 'IP 110.242.68.66 属中国网段', t: Date.now() };", ctx);
     const cases = [
       ['baidu.com', 'direct', '中国域名库'],      // 用户截图场景：百度应直连
       ['www.qq.com', 'direct', '中国域名库'],
       ['gov.cn', 'direct', '.cn 域名'],
-      ['google.com', 'proxy', '海外域名'],
-      ['github.com', 'proxy', '海外域名'],
+      ['google.com', 'proxy', '实时 IP 归属判定'],
+      ['github.com', 'proxy', '实时 IP 归属判定'],
+      ['cache-cn.example', 'direct', '实时 IP 归属判定'],
+      ['brand-new-cn.example', 'direct', '稳妥直连'],
       ['localhost', 'direct', '本地/保留地址']
     ];
     let routeOk = true;
@@ -229,6 +279,36 @@ else console.log('PASS  .cn 域名在 DNS 之前命中，未触发查询');
     }
     if (routeOk) console.log('PASS  当前页面路由判定 (baidu.com→直连/中国域名库 · google.com→代理 · 强制规则/模式覆盖均正确)');
     else fail++;
+
+    // ── v2.0 实时 IP 归属：先解析真实 IP，再决定走不走代理 ────────────────
+    const explain = (h, o) => vm.runInContext('explainHost(' + JSON.stringify(h) + ',' + JSON.stringify(o || {}) + ')', ctx);
+    const e1 = await explain('new-cn-site.example', { fresh: true });   // 域名库完全没收录的新国内站
+    const e2 = await explain('overseas-site.example', { fresh: true }); // 真境外
+    const e3 = await explain('cdn-fronted.example', { fresh: true });   // 境外 IP 但 CNAME 指向国内 CDN
+    const e4 = await explain('no-dns.example', { fresh: true });        // 解析不出来
+    const hmCn = vm.runInContext("HOSTMAP['new-cn-site.example']", ctx);
+    const hmOs = vm.runInContext("HOSTMAP['overseas-site.example']", ctx);
+    let ipOwnOk = e1.decision === 'direct' && e1.ips[0] === '110.242.68.66' &&
+      e2.decision === 'proxy' && e2.ips[0] === '93.184.216.34' &&
+      e3.decision === 'direct' && /CNAME/.test(String(e3.detail)) &&
+      e4.decision === 'direct' &&
+      hmCn && hmCn.d === 1 && hmOs && hmOs.d === 0;
+    if (!ipOwnOk) {
+      console.log('FAIL  IP 归属判定: 新国内站=' + JSON.stringify(e1) + '\n      境外=' + JSON.stringify(e2) +
+        '\n      CNAME=' + JSON.stringify(e3) + '\n      无解析=' + JSON.stringify(e4) +
+        '\n      cache cn=' + JSON.stringify(hmCn) + ' os=' + JSON.stringify(hmOs));
+      fail++;
+    } else console.log('PASS  IP 归属优先 (新国内站→直连 · 境外→代理 · 境外IP+国内CNAME→直连 · 解析不出→默认直连)');
+    // 解析结论要落进 PAC：新站下一跳直接按缓存走
+    const pacHm2 = vm.runInContext('buildPac(' + JSON.stringify(smartCfg) + ')', ctx);
+    if (pacHm2.indexOf('new-cn-site.example') < 0) { console.log('FAIL  解析结论未写进 PAC'); fail++; }
+    else console.log('PASS  解析结论写进 PAC (下一跳即按真实归属分流)');
+    // 未知归属改成走代理时，解析不出来的域名必须走代理
+    vm.runInContext("cachedCfg = " + JSON.stringify(Object.assign({}, smartCfg, { unknownPolicy: 'proxy' })) + ";", ctx);
+    const e5 = await explain('no-dns.example', { fresh: true });
+    if (e5.decision !== 'proxy') { console.log('FAIL  unknownPolicy=proxy 未生效: ' + JSON.stringify(e5)); fail++; }
+    else console.log('PASS  unknownPolicy 生效 (解析不出→代理)');
+    vm.runInContext("cachedCfg = " + JSON.stringify(smartCfg) + ";", ctx);
 
     // 流量统计：trafficBucket 按 PAC 同源规则分流；自身探测域名排除
     const bucket = (url) => vm.runInContext('trafficBucket(' + JSON.stringify(url) + ')', ctx);

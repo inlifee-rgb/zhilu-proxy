@@ -14,6 +14,7 @@ const DEFAULTS = Object.freeze({
   dnsCheck: true,
   cnDomainList: true,
   failOpen: true,           // 代理端口不通时自动直连，避免全网断网
+  unknownPolicy: 'direct',  // direct | proxy —— 解析不出归属时默认直连，绝不盲目丢掉代理
   clashApiHost: '127.0.0.1',
   clashApiPort: 9097,
   clashSecret: 'set-your-secret'
@@ -73,6 +74,7 @@ async function applyStoredRules() {
     CN_V4_CSV = saved.v4;
     CN_V6_CSV = saved.v6;
     G4 = null; V6 = null;                              // 重建索引缓存
+    pacStaticCache = { sig: '', text: '' };            // 规则变了，PAC 静态段必须重建
     ACTIVE_META = Object.assign({}, saved.meta || {}, { live: true });
   } else {
     ACTIVE_META = Object.assign({}, BUILTIN_META, { live: false });
@@ -97,6 +99,7 @@ async function updateRulesFromApnic() {
       fetchedAt: Date.now(), live: true
     };
     await chrome.storage.local.set({ rules: { v4: parsed.v4.join(','), v6: parsed.v6.join(','), meta } });
+    pacStaticCache = { sig: '', text: '' };
     await applyStoredRules();
     return { ok: true, meta: ACTIVE_META };
   } catch (e) {
@@ -113,7 +116,276 @@ function rulesAgeDays() {
   return Math.max(0, Math.floor((Date.now() - t) / 86400000));
 }
 
+/* ------------------------------------------- IP 归属判定引擎 (v2.0 核心) --- */
+/* 判定原则（v2.0 起强制）：先解析目标域名的真实 IP → 看 IP 归属 → 中国直连、
+ * 境外才走代理。域名库只做「已知站点」的快速路径，不再是唯一依据；
+ * 解析不出结果时按 unknownPolicy 处理（默认直连），绝不因为「库没收录」就丢代理。 */
+const PAC_REV = 'ip-first-2.0.0';        // 强制刷新标记：版本变了就重建 PAC
+
+/* 境内公共 DoH（JSON 接口）。阿里/DNSPod 解析结果直连可达，Cloudflare 仅兜底。 */
+const DOH_ENDPOINTS = [
+  { url: 'https://223.5.5.5/resolve?name=', name: 'AliDNS' },
+  { url: 'https://doh.pub/dns-query?name=', name: 'DNSPod' },
+  { url: 'https://cloudflare-dns.com/dns-query?name=', name: 'Cloudflare' }
+];
+
+/* CNAME 链指向这些域，说明背后是中国 CDN —— IP 看着在境外/GIA 也算国内站点。 */
+const CN_CNAME_SUFFIX = [
+  '.cn', '.kunlun.com', '.kunlunca.com', '.kunlungr.com', '.cdngslb.com',
+  '.aliyuncs.com', '.alicdn.com', '.qcloudcdn.com', '.myqcloud.com',
+  '.tencent-cloud.net', '.chinacache.com', '.cdntip.com', '.wscdns.com',
+  '.wscloudcdn.com', '.bdydns.com', '.bdstatic.com', '.bcebos.com',
+  '.qbox.me', '.qiniucdn.com', '.21cn.net', '.cngslb.com', '.dnspod.net'
+];
+
+const HOSTMAP_MAX = 1500;                 // PAC 里最多塞多少条「域名→归属」
+const TTL_DIRECT = 12 * 3600e3;           // 国内结论缓存 12h
+const TTL_PROXY = 3 * 3600e3;             // 境外结论缓存 3h
+const TTL_UNKNOWN = 10 * 60e3;            // 解析失败 10 分钟后再试
+
+let HOSTMAP = Object.create(null);        // host -> { d:1直连/0代理, r:原因, t:时间戳 }
+let hostmapReady = false;
+let pacRefreshTimer = null;
+let hostmapSaveTimer = null;
+const inflight = new Map();               // host -> Promise（并发去重）
+
+function hostFingerprint() {
+  const keys = Object.keys(HOSTMAP);
+  return PAC_REV + '#' + keys.length;
+}
+
+function pruneHostmap() {
+  const keys = Object.keys(HOSTMAP);
+  if (keys.length <= HOSTMAP_MAX) return;
+  keys.sort((a, b) => (HOSTMAP[a].t || 0) - (HOSTMAP[b].t || 0));
+  for (const k of keys.slice(0, keys.length - HOSTMAP_MAX)) delete HOSTMAP[k];
+}
+
+/* PAC 只需要「域名→直连/代理」的布尔结论，用紧凑对象注入。 */
+function hostmapForPac() {
+  const out = Object.create(null);
+  for (const k of Object.keys(HOSTMAP)) out[k] = HOSTMAP[k].d === 1 ? 1 : 0;
+  return out;
+}
+
+async function loadHostmap() {
+  try {
+    const s = await chrome.storage.local.get('hostmap');
+    if (s && s.hostmap && typeof s.hostmap === 'object') {
+      for (const k of Object.keys(s.hostmap)) {
+        const e = s.hostmap[k];
+        if (e && (e.d === 0 || e.d === 1)) HOSTMAP[k] = { d: e.d, r: String(e.r || ''), t: Number(e.t) || 0 };
+      }
+    }
+  } catch (_) {}
+  hostmapReady = true;
+}
+
+function saveHostmap() {
+  if (hostmapSaveTimer) return;
+  hostmapSaveTimer = setTimeout(() => {
+    hostmapSaveTimer = null;
+    const snap = {};
+    for (const k of Object.keys(HOSTMAP)) snap[k] = HOSTMAP[k];
+    chrome.storage.local.set({ hostmap: snap }).catch(() => {});
+  }, 4000);
+}
+
+function rememberHost(host, d, r) {
+  const prev = HOSTMAP[host];
+  HOSTMAP[host] = { d: d ? 1 : 0, r: String(r || ''), t: Date.now() };
+  pruneHostmap();
+  saveHostmap();
+  // 结论变化才重建 PAC：新域名第一次解析完成就要让 PAC 用上，旧结论不变则不折腾
+  if (!prev || prev.d !== HOSTMAP[host].d) schedulePacRefresh();
+}
+
+function schedulePacRefresh() {
+  if (pacRefreshTimer) return;
+  pacRefreshTimer = setTimeout(async () => {
+    pacRefreshTimer = null;
+    try {
+      const cfg = cachedCfg || await getCfg();
+      if (!cfg.enabled || cfg.mode !== 'smart') return;
+      await apply(cfg);
+      refreshRouteBadge();
+    } catch (_) {}
+  }, 2500);
+}
+
+function isIpLiteral(h) { return ip2n(h) >= 0 || String(h).indexOf(':') >= 0; }
+
+/* DoH 解析：一次拿到 A 记录 + CNAME 链。境内接口优先，取第一个有结果的。 */
+async function dohResolve(host, type) {
+  for (const ep of DOH_ENDPOINTS) {
+    const url = ep.url + encodeURIComponent(host) + '&type=' + (type || 'A');
+    const ctl = new AbortController();
+    const timer = setTimeout(() => ctl.abort(), 4000);
+    try {
+      const r = await fetch(url, {
+        signal: ctl.signal, cache: 'no-store',
+        headers: { accept: 'application/dns-json' }
+      });
+      if (!r || !r.ok) continue;
+      const j = await r.json();
+      const ans = (j && (j.Answer || j.answer)) || [];
+      const ips = [], cnames = [];
+      for (const a of ans) {
+        const t = Number(a && a.type);
+        const data = String((a && a.data) || '');
+        if (t === 1) ips.push(data);
+        else if (t === 28 && !ips.length) ips.push(data);
+        else if (t === 5) cnames.push(data.replace(/\.$/, '').toLowerCase());
+      }
+      if (ips.length || cnames.length) return { ips, cnames, source: ep.name };
+    } catch (_) { /* 换下一个 DoH */ }
+    finally { clearTimeout(timer); }
+  }
+  return { ips: [], cnames: [], source: '' };
+}
+
+/* 归属判定：任一 IP 落在中国网段 → 中国；否则看 CNAME 是否指向国内 CDN；
+ * 都否且确实有 IP → 境外；一点线索都没有 → unknown（交给 unknownPolicy）。 */
+function judgeOwnership(ips, cnames) {
+  for (const ip of ips) {
+    if (ip.indexOf(':') >= 0 ? in6(ip) : in4(ip)) {
+      return { verdict: 'cn', reason: 'IP ' + ip + ' 属中国网段' };
+    }
+  }
+  for (const c of cnames) {
+    for (const suf of CN_CNAME_SUFFIX) {
+      if (c === suf.slice(1) || c.slice(-suf.length) === suf) {
+        return { verdict: 'cn', reason: 'CNAME 指向国内 CDN ' + c };
+      }
+    }
+  }
+  if (ips.length) return { verdict: 'overseas', reason: 'IP ' + ips[0] + ' 在境外' };
+  return { verdict: 'unknown', reason: '解析不到 IP' };
+}
+
+/* 解析 + 判定 + 落缓存；同一个域名并发请求共用一次解析。 */
+function resolveOwnership(host) {
+  if (inflight.has(host)) return inflight.get(host);
+  const p = (async () => {
+    let r = await dohResolve(host, 'A');
+    // 只有 IPv6 记录的站点（AAAA）也要能判归属
+    if (!r.ips.length && !r.cnames.length) {
+      const r6 = await dohResolve(host, 'AAAA');
+      if (r6.ips.length || r6.cnames.length) r = r6;
+    }
+    const j = judgeOwnership(r.ips, r.cnames);
+    return { host, ips: r.ips, cnames: r.cnames, source: r.source, verdict: j.verdict, reason: j.reason };
+  })().finally(() => inflight.delete(host));
+  inflight.set(host, p);
+  return p;
+}
+
+function cacheEntryFresh(e) {
+  if (!e) return false;
+  const ttl = e.d === 0 ? TTL_PROXY : TTL_DIRECT;
+  return Date.now() - (e.t || 0) < ttl;
+}
+
+/* 面向判定/说明的统一入口：优先用缓存，必要时真解析一次。
+ * 返回 { decision:'direct'|'proxy'|'unknown', via, detail, ips, cname, reason, cached } */
+async function explainHost(rawHost, opts) {
+  const fresh = !!(opts && opts.fresh);
+  const budgetMs = (opts && opts.budgetMs) || 0;
+  let host = String(rawHost || '').toLowerCase();
+  while (host.charAt(host.length - 1) === '.') host = host.slice(0, -1);
+  if (!host) return { decision: 'unknown', via: '无主机名', detail: '', ips: [] };
+
+  const isLiteral = isIpLiteral(host);
+  if (isLiteral) {
+    const cn = host.indexOf(':') >= 0 ? in6(host) : in4(host);
+    return {
+      decision: cn ? 'direct' : 'proxy',
+      via: cn ? '中国 IP 网段' : '境外 IP',
+      detail: host, ips: [host], cached: true
+    };
+  }
+
+  let e = HOSTMAP[host];
+  if (!fresh && cacheEntryFresh(e)) {
+    return {
+      decision: e.d === 1 ? 'direct' : 'proxy',
+      via: '实时 IP 归属判定（缓存）', detail: e.r, ips: [], cached: true
+    };
+  }
+
+  let job = resolveOwnership(host);
+  if (budgetMs > 0) {
+    job = await Promise.race([
+      job,
+      new Promise((res) => setTimeout(() => res(null), budgetMs))
+    ]);
+    if (!job) {
+      // 预算内没解析完：先按现有结论/未知策略回答，后台解析完会自己刷新 PAC
+      if (e) return { decision: e.d === 1 ? 'direct' : 'proxy', via: '上次判定结果', detail: e.r, ips: [], cached: true };
+      const dflt = (cachedCfg && cachedCfg.unknownPolicy) === 'proxy' ? 'proxy' : 'direct';
+      return { decision: dflt, via: '解析中 · 暂按稳妥策略', detail: '正在后台解析 ' + host + ' 的 IP', ips: [], cached: false };
+    }
+  }
+  const r = await job;
+  if (r.verdict === 'cn') {
+    rememberHost(host, 1, r.reason);
+    return { decision: 'direct', via: '实时 IP 归属判定', detail: r.reason, ips: r.ips, cname: r.cnames[0] || '', source: r.source };
+  }
+  if (r.verdict === 'overseas') {
+    rememberHost(host, 0, r.reason);
+    return { decision: 'proxy', via: '实时 IP 归属判定', detail: r.reason, ips: r.ips, source: r.source };
+  }
+  const dflt = (cachedCfg && cachedCfg.unknownPolicy) === 'proxy' ? 'proxy' : 'direct';
+  return {
+    decision: dflt,
+    via: dflt === 'direct' ? '解析不到归属 · 稳妥直连' : '解析不到归属 · 按设置走代理',
+    detail: host + ' 未解析出 IP，先不盲目丢进代理', ips: [], source: r.source
+  };
+}
+
+/* 预热队列：请求一出现就把域名送去做 DoH 解析，未知新站也能在首屏之后拿到正确归属 */
+const prewarmQueue = [];
+let prewarmActive = 0;
+const prewarmSeen = new Map();
+function prewarmHost(host) {
+  const h = String(host || '').toLowerCase();
+  if (!h || h.length > 100 || isIpLiteral(h)) return;
+  if (h === 'localhost' || h.slice(-6) === '.local') return;
+  if (isLocal(h)) return;
+  const now = Date.now();
+  const last = prewarmSeen.get(h) || 0;
+  if (now - last < 5 * 60e3) return;
+  const e = HOSTMAP[h];
+  if (cacheEntryFresh(e)) return;
+  prewarmSeen.set(h, now);
+  if (prewarmSeen.size > 3000) prewarmSeen.clear();
+  if (prewarmQueue.length > 200) return;
+  prewarmQueue.push(h);
+  pumpPrewarm();
+}
+function pumpPrewarm() {
+  while (prewarmActive < 3 && prewarmQueue.length) {
+    const h = prewarmQueue.shift();
+    prewarmActive++;
+    resolveOwnership(h)
+      .then((r) => {
+        if (r.verdict === 'cn') rememberHost(h, 1, r.reason);
+        else if (r.verdict === 'overseas') rememberHost(h, 0, r.reason);
+      })
+      .catch(() => {})
+      .finally(() => { prewarmActive--; pumpPrewarm(); });
+  }
+}
+
 /* ---------------------------------------------------------------- PAC --- */
+/* PAC 判定顺序（v2.0）：
+ *   1) 本地/保留地址 → 直连
+ *   2) 用户强制直连 / 强制代理
+ *   3) 已解析缓存 HOSTMAP（SW 用 DoH 查过真实 IP 的结论）→ 直接用
+ *   4) .cn 后缀 + 内置中国域名库（已知站点快速路径）
+ *   5) 实时 dnsResolve → 命中中国网段直连；明确解析到境外 IP 才走代理
+ *   6) 解析不出来 → 按 UNKNOWN_DIRECT（默认直连），不再"未知即代理"
+ */
 const PAC_BODY = `
 function _ip2n(s){
   var p=String(s||'').split('.');
@@ -197,6 +469,7 @@ function _cnDomain(h){
   for(var i=0;i<a.length;i++)if(a[i]&&_ends(h,a[i]))return true;
   return false;
 }
+function _has(o,k){return Object.prototype.hasOwnProperty.call(o,k);}
 function FindProxyForURL(url,host){
   var h=String(host||'').toLowerCase();
   while(h.charAt(h.length-1)==='.')h=h.slice(0,-1);
@@ -205,13 +478,22 @@ function FindProxyForURL(url,host){
   var i;
   for(i=0;i<DIRECT_LIST.length;i++)if(DIRECT_LIST[i]&&_ends(h,DIRECT_LIST[i]))return 'DIRECT';
   for(i=0;i<PROXY_LIST.length;i++)if(PROXY_LIST[i]&&_ends(h,PROXY_LIST[i]))return PROXY_ENDPOINT;
+  /* ① 已解析缓存：SW 用 DoH 查过真实 IP 并判过归属的域名，直接照结论走 */
+  if(HOSTMAP&&_has(HOSTMAP,h))return HOSTMAP[h]?'DIRECT':PROXY_ENDPOINT;
+  /* ② 已知中国站点快速路径 */
   if(OPT.domains&&_cnDomain(h))return 'DIRECT';
+  /* ③ 实时解析真实 IP 判归属：中国 IP 直连，明确境外 IP 才走代理 */
   if(OPT.dns){
     var literal=(_ip2n(h)>=0||h.indexOf(':')>=0);
     var ip=literal?h:dnsResolve(h);
-    if(ip&&(ip.indexOf(':')>=0?_in6(ip):_in4(ip)))return 'DIRECT';
+    if(ip&&ip!=='0.0.0.0'){
+      if(ip.indexOf(':')>=0){if(_in6(ip))return 'DIRECT';}
+      else if(_in4(ip))return 'DIRECT';
+      return PROXY_ENDPOINT;
+    }
   }
-  return PROXY_ENDPOINT;
+  /* ④ 解析不出归属 ≠ 境外：绝不把可能是国内的站点丢进代理（旧版最大误判） */
+  return UNKNOWN_DIRECT?'DIRECT':PROXY_ENDPOINT;
 }
 `;
 
@@ -223,27 +505,42 @@ function normList(list) {
     .slice(0, 500);
 }
 
+let pacStaticCache = { sig: '', text: '' };
 function buildPac(cfg) {
   const port = Number(cfg.proxyPort) > 0 ? Number(cfg.proxyPort) : 7897;
   const host = String(cfg.proxyHost || '127.0.0.1').trim();
-  const lines = [
-    '// Zhilu PAC - autogenerated: CN direct, overseas via proxy',
-    'var CN_V4_CSV = ' + JSON.stringify(CN_V4_CSV) + ';',
-    'var CN_V6_CSV = ' + JSON.stringify(CN_V6_CSV) + ';',
-    'var CN_DOMAIN_CSV = ' + JSON.stringify(CN_DOMAIN_CSV) + ';',
-    'var PROXY_ENDPOINT = ' + JSON.stringify('PROXY ' + host + ':' + port) + ';',
-    'var DIRECT_LIST = ' + JSON.stringify(normList(cfg.forceDirect)) + ';',
-    'var PROXY_LIST = ' + JSON.stringify(normList(cfg.forceProxy)) + ';',
-    'var OPT = ' + JSON.stringify({ local: true, dns: !!cfg.dnsCheck, domains: !!cfg.cnDomainList }) + ';',
-    PAC_BODY
-  ];
-  // Chrome 强制 pacScript.data 为纯 ASCII：中文注释/域名一律转成 \uXXXX 转义。
-  // 规则库与模板通常全 ASCII，先 test 短路，避免每次生成都对 115KB 做全量 replace
-  // 并构造一个新字符串（冷启动/改模式时的可观开销）。
-  const raw = lines.join('\n');
-  return /[^\x00-\x7F]/.test(raw)
-    ? raw.replace(/[^\x00-\x7F]/g, (ch) => '\\u' + ch.charCodeAt(0).toString(16).padStart(4, '0'))
-    : raw;
+  // 静态段（规则库 + 配置 + PAC 模板）只在规则/配置变化时重建；
+  // 域名归属缓存每次都要变，单独拼在尾部，避免为了几百条缓存反复序列化 115KB 规则。
+  const sig = [
+    PAC_REV, host, port,
+    CN_V4_CSV.length, CN_V6_CSV.length, CN_DOMAIN_CSV.length,
+    !!cfg.dnsCheck, !!cfg.cnDomainList, cfg.unknownPolicy,
+    JSON.stringify(normList(cfg.forceDirect)), JSON.stringify(normList(cfg.forceProxy))
+  ].join('|');
+  if (pacStaticCache.sig !== sig) {
+    const lines = [
+      '// Zhilu PAC rev ' + PAC_REV + ' - IP-first: CN IP direct, overseas via proxy',
+      'var CN_V4_CSV = ' + JSON.stringify(CN_V4_CSV) + ';',
+      'var CN_V6_CSV = ' + JSON.stringify(CN_V6_CSV) + ';',
+      'var CN_DOMAIN_CSV = ' + JSON.stringify(CN_DOMAIN_CSV) + ';',
+      'var UNKNOWN_DIRECT = ' + ((cfg.unknownPolicy === 'proxy') ? 'false' : 'true') + ';',
+      'var PROXY_ENDPOINT = ' + JSON.stringify('PROXY ' + host + ':' + port) + ';',
+      'var DIRECT_LIST = ' + JSON.stringify(normList(cfg.forceDirect)) + ';',
+      'var PROXY_LIST = ' + JSON.stringify(normList(cfg.forceProxy)) + ';',
+      'var OPT = ' + JSON.stringify({ local: true, dns: !!cfg.dnsCheck, domains: !!cfg.cnDomainList }) + ';',
+      PAC_BODY
+    ];
+    // Chrome 强制 pacScript.data 为纯 ASCII：中文注释/域名一律转成 \uXXXX 转义。
+    const raw = lines.join('\n');
+    pacStaticCache = {
+      sig,
+      text: /[^\x00-\x7F]/.test(raw)
+        ? raw.replace(/[^\x00-\x7F]/g, (ch) => '\\u' + ch.charCodeAt(0).toString(16).padStart(4, '0'))
+        : raw
+    };
+  }
+  // HOSTMAP 放在最后：PAC 脚本整体执行完才会调 FindProxyForURL，顺序不影响取值
+  return pacStaticCache.text + '\nvar HOSTMAP = ' + JSON.stringify(hostmapForPac()) + ';\n';
 }
 
 /* -------------------------------------- 当前页面路由判定（与 PAC 同规则） --- */
@@ -347,17 +644,30 @@ function classifyHost(rawHost, cfg) {
   for (const d of normList(cfg.forceProxy)) {
     if (d && ends(h, d)) return { decision: 'proxy', via: '自定义强制代理', detail: d };
   }
+  // 已解析缓存：SW 用 DoH 查过真实 IP 的结论，优先于域名库
+  const hm = HOSTMAP[h];
+  if (hm && (hm.d === 0 || hm.d === 1)) {
+    return {
+      decision: hm.d === 1 ? 'direct' : 'proxy',
+      via: '实时 IP 归属判定',
+      detail: hm.r || h
+    };
+  }
   if (cfg.cnDomainList && isCnDomain(h)) {
     const isCnTld = h.slice(-3) === '.cn';
     return { decision: 'direct', via: isCnTld ? '.cn 域名' : '中国域名库', detail: h };
   }
-  // 字面 IP：用中国 IP 段判定（域名场景 PAC 会 dnsResolve，SW 无同步 DNS，
-  // 但域名库 + .cn 已覆盖主流中国站点）
+  // 字面 IP：用中国 IP 段判定（域名场景 PAC 会 dnsResolve，这里只回答字面量）
   if (cfg.dnsCheck && (ip2n(h) >= 0 || h.indexOf(':') >= 0)) {
     const hit = h.indexOf(':') >= 0 ? in6(h) : in4(h);
     if (hit) return { decision: 'direct', via: '中国 IP 网段', detail: h };
+    return { decision: 'proxy', via: '境外 IP', detail: h };
   }
-  return { decision: 'proxy', via: '海外域名', detail: h };
+  // 还没解析过的新域名：不再默认代理。默认直连（可在设置里改成代理）
+  if (cfg.unknownPolicy === 'proxy') {
+    return { decision: 'proxy', via: '未知归属 · 按设置走代理', detail: h + ' 尚未解析出 IP' };
+  }
+  return { decision: 'direct', via: '未知归属 · 稳妥直连', detail: h + ' 尚未解析出 IP，先不走代理' };
 }
 
 /* ------------------------------------------------------------- traffic --- */
@@ -390,6 +700,8 @@ function initTrafficObserver() {
       if (!b) return;
       b.requests += 1;
       try { if (d.requestBody && d.requestBody.contentLength != null) b.bytes += num(d.requestBody.contentLength); } catch (_) {}
+      // 顺手把这个域名送去做 IP 归属解析：新开的国内站点下一跳就能拿到正确结论
+      try { prewarmHost(new URL(d.url).hostname); } catch (_) {}
     }, { urls: ['http://*/*', 'https://*/*'] }, ['requestBody']);
 
     wr.onCompleted.addListener((d) => {
@@ -490,7 +802,14 @@ async function refreshRouteBadge(opts) {
     if (/^https?:\/\//i.test(url)) {
       try { host = new URL(url).hostname; } catch (_) { host = ''; }
     }
-    const d = host ? classifyHost(host, cfg) : null;
+    // 图标要反映「真实 IP 归属」：缓存命中是毫秒级，未命中时最多等 900ms 回落到静态判定
+    let d = host ? classifyHost(host, cfg) : null;
+    if (host) {
+      try {
+        const ex = await explainHost(host, { budgetMs: 900 });
+        d = { decision: ex.decision, via: ex.via, detail: ex.detail };
+      } catch (_) {}
+    }
     badgeDot(d ? d.decision : 'unknown', force);
   } catch (_) {
     badgeDot('unknown', force);
@@ -840,6 +1159,7 @@ async function ipInfo() {
 /* ------------------------------------------------------------ events --- */
 chrome.runtime.onInstalled.addListener(async () => {
   await applyStoredRules();
+  await loadHostmap();
   const cfg = await getCfg();
   await chrome.storage.local.set({ cfg: cfg });
   chrome.alarms.create('zhilu-health', { periodInMinutes: 1 });
@@ -848,14 +1168,17 @@ chrome.runtime.onInstalled.addListener(async () => {
   // 否则装完扩展第一次点图标要干等好几秒。探测结果下一分钟还会再测。
   healthTick().catch(() => {});
   await apply(cfg);
+  await chrome.storage.local.set({ pacRev: PAC_REV }).catch(() => {});
 });
 
 chrome.runtime.onStartup.addListener(async () => {
   await applyStoredRules();
+  await loadHostmap();
   chrome.alarms.create('zhilu-health', { periodInMinutes: 1 });
   chrome.alarms.create('zhilu-rules', { periodInMinutes: 1440 });
   const cfg = await getCfg();
   await apply(cfg);
+  await chrome.storage.local.set({ pacRev: PAC_REV }).catch(() => {});
 });
 
 /* 切换标签 / 页面导航完成 → 刷新工具栏角标，让它始终反映当前页面路由 */
@@ -989,10 +1312,44 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           sendResponse({ ok: true, available: false, host: '', url: url, title: title,
             decision: { decision: 'unknown', via: '无法读取当前标签页', detail: '需 tabs 权限或非网页' } });
         } else {
-          const d = classifyHost(host, cfg);
+          // 先给静态结论兜底，再用真实解析结果（含 IP）覆盖：
+          // 面板必须能回答「这个域名解析到哪个 IP、为什么这么走」。
+          const base = classifyHost(host, cfg);
+          let decision = base;
+          let ips = [];
+          let reason = '';
+          try {
+            const ex = await explainHost(host, { budgetMs: 1800 });
+            ips = ex.ips || [];
+            reason = ex.reason || '';
+            decision = { decision: ex.decision, via: ex.via,
+              detail: (ex.detail || '') + (ips.length > 1 ? '（共 ' + ips.length + ' 个 IP）' : '') };
+          } catch (_) {}
           sendResponse({ ok: true, available: true, host: host, url: url, title: title,
-            decision: d, checkedAt: new Date().toISOString() });
+            decision: decision, ips: ips, reason: reason,
+            checkedAt: new Date().toISOString() });
         }
+        break;
+      }
+      // 手动/自动查一个域名的真实归属：返回 IP、CNAME、判定依据
+      case 'explainHost': {
+        const r = await explainHost(msg.host || '', { fresh: !!msg.fresh });
+        sendResponse(Object.assign({ ok: true }, r));
+        break;
+      }
+      case 'hostmapStats': {
+        const keys = Object.keys(HOSTMAP);
+        let direct = 0, proxy = 0;
+        for (const k of keys) (HOSTMAP[k].d === 1 ? direct++ : proxy++);
+        sendResponse({ ok: true, total: keys.length, direct: direct, proxy: proxy,
+          max: HOSTMAP_MAX, rev: PAC_REV });
+        break;
+      }
+      case 'clearHostmap': {
+        HOSTMAP = Object.create(null);
+        await chrome.storage.local.set({ hostmap: {} }).catch(() => {});
+        await apply(cfg);
+        sendResponse({ ok: true });
         break;
       }
       case 'testOverseas': {
@@ -1025,14 +1382,20 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 // 的主因。现在先比对实际模式，一致就直接返回。
 chrome.alarms.create('zhilu-health', { periodInMinutes: 1 })
   .then(() => applyStoredRules())
+  .then(() => loadHostmap())
   // 先把状态灯点亮，再比对代理模式：图标绝不能依赖后面的 proxy 读写是否顺利
   .then(() => { refreshRouteBadge({ force: true }); return getCfg(); })
   .then(async (c) => {
     const expected = expectMode(c);
     const cur = await proxyGet().catch(() => null);
     const actual = cur && cur.value ? cur.value.mode : 'unknown';
+    // 强制刷新：判定引擎升级（PAC_REV 变化）后必须重建 PAC，
+    // 否则旧 PAC 会一直挂在浏览器里继续按老规则分流。
+    const s = await chrome.storage.local.get('pacRev').catch(() => ({}));
+    const needForce = !s || s.pacRev !== PAC_REV;
     // 规则更新走 updateRules 显式 apply，所以这里只需比模式即可
-    if (actual === expected && !lastError) return;   // 灯已在上一步点亮
+    if (!needForce && actual === expected && !lastError) return;   // 灯已在上一步点亮
     await apply(c);
+    await chrome.storage.local.set({ pacRev: PAC_REV }).catch(() => {});
   })
   .catch((e) => console.error('[智路] 冷启动失败:', e));
