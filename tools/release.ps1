@@ -32,8 +32,8 @@ function Find-Git {
   throw '找不到 git.exe'
 }
 $git = Find-Git
-function G { param([string[]]$Args) & $git -C $Repo @Args }
-function GProxy { param([string[]]$Args) & $git -C $Repo -c "http.proxy=$Proxy" -c "https.proxy=$Proxy" @Args }
+function G { param([string[]]$GitArgs) & $git -C $Repo @GitArgs }
+function GProxy { param([string[]]$GitArgs) & $git -C $Repo -c "http.proxy=$Proxy" -c "https.proxy=$Proxy" @GitArgs }
 
 $mfPath = Join-Path $Repo 'manifest.json'
 $mf = Get-Content -LiteralPath $mfPath -Raw -Encoding UTF8 | ConvertFrom-Json
