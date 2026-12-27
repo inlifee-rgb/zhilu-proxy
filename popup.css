@@ -609,3 +609,27 @@ details[open] .fold-caret { transform: rotate(180deg); }
   .spotlight { transform: none !important; }
   .has-beam::after { display: none; }
 }
+
+/* ── 更新提示条 ─────────────────────────────────────────────── */
+.update-bar {
+  display: flex; align-items: center; gap: 10px;
+  margin: 8px 12px 0; padding: 9px 11px; border-radius: 14px;
+  background: rgba(255, 252, 240, .92);
+  border: 1px solid rgba(245, 197, 66, .55);
+  box-shadow: 0 4px 14px rgba(160, 120, 20, .10);
+}
+.update-bar[hidden] { display: none !important; }
+.update-bar.is-forced {
+  background: rgba(255, 244, 244, .95);
+  border-color: rgba(239, 68, 68, .55);
+  box-shadow: 0 4px 14px rgba(190, 40, 40, .14);
+}
+.update-bar .ub-main { min-width: 0; flex: 1; }
+.update-bar .ub-title { font-size: 11.5px; font-weight: 750; color: var(--text); }
+.update-bar.is-forced .ub-title { color: #B42318; }
+.update-bar .ub-sub {
+  margin-top: 2px; font-size: 10.5px; line-height: 1.45; color: var(--muted);
+  overflow: hidden; text-overflow: ellipsis;
+}
+.update-bar .ub-actions { display: flex; align-items: center; gap: 6px; flex: none; }
+.update-bar .btn-mini { padding: 5px 10px; font-size: 10.5px; border-radius: 9px; }

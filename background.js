@@ -722,13 +722,21 @@ initTrafficObserver();
 async function getCfg() {
   const stored = await chrome.storage.local.get('cfg');
   cachedCfg = Object.assign({}, DEFAULTS, stored.cfg || {});
+  // 强制更新逾期：分流降级为全直连（安全模式），用户配置本身不被改写
+  if (updateSafeMode()) {
+    cachedCfg._baseMode = cachedCfg.mode;
+    cachedCfg.mode = 'direct';
+    cachedCfg._safeMode = true;
+  }
   return cachedCfg;
 }
 
 async function setCfg(patch) {
-  const next = Object.assign({}, await getCfg(), patch || {});
-  await chrome.storage.local.set({ cfg: next });
+  const stored = await chrome.storage.local.get('cfg');
+  const base = Object.assign({}, DEFAULTS, stored.cfg || {});
+  await chrome.storage.local.set({ cfg: Object.assign({}, base, patch || {}) });
   offline = false;
+  const next = await getCfg();
   await apply(next);
   return next;
 }
@@ -786,6 +794,8 @@ async function activeTab() {
 async function refreshRouteBadge(opts) {
   const force = !!(opts && opts.force);
   const retry = (opts && opts.retry) || 0;
+  // 有新版本时角标优先报更新（红点），用户处理完再回到路由色
+  if (updateBadgePending()) { badgeDot('error', force); return; }
   try {
     const cfg = cachedCfg || await getCfg();
     if (!cfg || !cfg.enabled) { badgeDot('off', force); return; }
@@ -1156,14 +1166,128 @@ async function ipInfo() {
            checkedAt: new Date().toISOString() };
 }
 
+/* ------------------------------------------------------- update guard --- */
+/* 「强制更新」分两层：
+ *   - 数据层（本文件已实现）：规则库 / hostmap / PAC_REV 变了就重建 PAC，秒级生效；
+ *   - 代码层（这里）：扩展只能"发现"远端有新版本，真正换磁盘文件由
+ *     tools/zhilu-updater.ps1 用 git checkout 最新 tag 完成。判定到版本更新后
+ *     由本文件触发 chrome.runtime.reload()，未打包扩展 reload 会重新读磁盘。
+ * forced 级别超过 deadlineHours 仍未更新 → 分流降级为全直连（安全模式），
+ * 宁可境外站打不开，也不让已知有问题的分流逻辑继续跑。 */
+const UPDATE_URL = 'https://raw.githubusercontent.com/inlifee-rgb/zhilu-proxy/master/update.json';
+const UPDATE_ALARM = 'zhilu-update';
+const RELOAD_MAX_ATTEMPTS = 2;
+
+let updateStatus = null;
+
+function parseVer(v) {
+  const m = String(v || '').trim().replace(/^v/i, '').split('.');
+  return [Number(m[0]) || 0, Number(m[1]) || 0, Number(m[2]) || 0];
+}
+function cmpVer(a, b) {
+  const x = parseVer(a), y = parseVer(b);
+  for (let i = 0; i < 3; i++) if (x[i] !== y[i]) return x[i] > y[i] ? 1 : -1;
+  return 0;
+}
+function localVersion() {
+  try { return chrome.runtime.getManifest().version; } catch (_) { return '0.0.0'; }
+}
+
+async function loadUpdateStatus() {
+  try {
+    const s = await chrome.storage.local.get('updateStatus');
+    if (s && s.updateStatus && s.updateStatus.remote) updateStatus = s.updateStatus;
+  } catch (_) {}
+}
+async function saveUpdateStatus() {
+  try { await chrome.storage.local.set({ updateStatus: updateStatus || {} }); } catch (_) {}
+}
+
+/* 安全模式：forced 且超过期限仍没更新 → 全直连 */
+function updateSafeMode() {
+  if (!updateStatus || updateStatus.level !== 'forced') return false;
+  if (cmpVer(updateStatus.remote, localVersion()) <= 0) return false;
+  const hours = Number(updateStatus.deadlineHours) || 24;
+  return Date.now() - (Number(updateStatus.firstSeenAt) || Date.now()) > hours * 3600e3;
+}
+
+/* 拉远端版本清单：只认 GitHub raw，其它来源一律不采信 */
+async function checkUpdate(opts) {
+  const manual = !!(opts && opts.manual);
+  const cur = localVersion();
+  let remote = null, err = '';
+  try {
+    const txt = await fetchText(UPDATE_URL + '?t=' + Date.now(), 9000);
+    remote = JSON.parse(txt);
+    if (!remote || !remote.version) throw new Error('update.json 缺少 version');
+  } catch (e) {
+    err = String((e && e.message) || e);
+    updateStatus = Object.assign({}, updateStatus || { local: cur }, {
+      state: 'checkfailed', error: err, checkedAt: Date.now()
+    });
+    await saveUpdateStatus();
+    if (manual) await apply(await getCfg());
+    return updateStatus;
+  }
+  const prev = (updateStatus && updateStatus.remote === String(remote.version)) ? updateStatus : null;
+  const newer = cmpVer(remote.version, cur) > 0;
+  const level = (remote.minSupported && cmpVer(cur, remote.minSupported) < 0)
+    ? 'forced' : String(remote.level || 'optional');
+  updateStatus = {
+    local: cur,
+    remote: String(remote.version),
+    level: newer ? level : 'uptodate',
+    notes: String(remote.notes || ''),
+    forceReason: String(remote.forceReason || ''),
+    deadlineHours: Number(remote.deadlineHours) || 24,
+    pacRev: String(remote.pacRev || ''),
+    firstSeenAt: newer ? (prev && prev.firstSeenAt ? prev.firstSeenAt : Date.now()) : null,
+    attempts: prev ? Number(prev.attempts) || 0 : 0,
+    state: newer ? (prev ? (prev.state || 'pending') : 'pending') : 'uptodate',
+    checkedAt: Date.now(),
+    error: ''
+  };
+  await saveUpdateStatus();
+  if (newer && updateSafeMode()) await apply(await getCfg());   // 逾期：立刻切安全模式
+  refreshRouteBadge();
+  return updateStatus;
+}
+
+/* 让扩展自己重载：文件已被 updater 换掉时 reload 会重新读磁盘。
+ * 拿不到新代码就退化成"请手动点一次 ↺"，并且最多试 2 次，避免死循环。 */
+async function trySelfReload() {
+  if (!updateStatus || cmpVer(updateStatus.remote, localVersion()) <= 0) {
+    return { ok: false, reason: '当前已是最新版本' };
+  }
+  if ((Number(updateStatus.attempts) || 0) >= RELOAD_MAX_ATTEMPTS) {
+    updateStatus.state = 'manual';
+    await saveUpdateStatus();
+    return { ok: false, reason: '自动重载未生效，请到 chrome://extensions 点一次刷新按钮' };
+  }
+  updateStatus.attempts = (Number(updateStatus.attempts) || 0) + 1;
+  updateStatus.state = 'reloading';
+  await saveUpdateStatus();
+  setTimeout(() => { try { chrome.runtime.reload(); } catch (_) {} }, 250);
+  return { ok: true, attempt: updateStatus.attempts };
+}
+
+/* 工具栏角标：有新版本时压过路由色点，优先提示更新 */
+function updateBadgePending() {
+  const s = updateStatus;
+  if (!s || !s.remote) return false;
+  return cmpVer(s.remote, localVersion()) > 0;
+}
+
 /* ------------------------------------------------------------ events --- */
 chrome.runtime.onInstalled.addListener(async () => {
   await applyStoredRules();
   await loadHostmap();
+  await loadUpdateStatus();
   const cfg = await getCfg();
   await chrome.storage.local.set({ cfg: cfg });
   chrome.alarms.create('zhilu-health', { periodInMinutes: 1 });
   chrome.alarms.create('zhilu-rules', { periodInMinutes: 1440 });  // 规则库每日更新
+  chrome.alarms.create(UPDATE_ALARM, { periodInMinutes: 360 });    // 版本自检每 6 小时
   // healthTick 会做端口探测（代理没开时最多两次 2.5s 超时），不能挡在 apply 前面：
   // 否则装完扩展第一次点图标要干等好几秒。探测结果下一分钟还会再测。
   healthTick().catch(() => {});
@@ -1174,8 +1298,10 @@ chrome.runtime.onInstalled.addListener(async () => {
 chrome.runtime.onStartup.addListener(async () => {
   await applyStoredRules();
   await loadHostmap();
+  await loadUpdateStatus();
   chrome.alarms.create('zhilu-health', { periodInMinutes: 1 });
   chrome.alarms.create('zhilu-rules', { periodInMinutes: 1440 });
+  chrome.alarms.create(UPDATE_ALARM, { periodInMinutes: 360 });
   const cfg = await getCfg();
   await apply(cfg);
   await chrome.storage.local.set({ pacRev: PAC_REV }).catch(() => {});
@@ -1193,6 +1319,13 @@ if (chrome.tabs && chrome.tabs.onUpdated) {
 
 chrome.alarms.onAlarm.addListener((alarm) => {
   if (alarm.name === 'zhilu-health') healthTick();
+  if (alarm.name === UPDATE_ALARM) {
+    (async () => {
+      const st = await checkUpdate();
+      if (st && st.state === 'pending') await trySelfReload();
+      await apply(await getCfg());
+    })().catch(() => {});
+  }
   if (alarm.name === 'zhilu-rules') {
     (async () => {
       const r = await updateRulesFromApnic();
@@ -1241,8 +1374,20 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           levelOfControl: levelOfControl,
           lastError: lastError || readError,
           livenessError: lastLivenessError,
+          localVersion: localVersion(),
+          update: updateStatus || null,
+          safeMode: !!cfg._safeMode,
           meta: Object.assign({}, ACTIVE_META, { ageDays: rulesAgeDays() })
         });
+        break;
+      }
+      case 'checkUpdate': {
+        const st = await checkUpdate({ manual: true });
+        sendResponse({ ok: true, update: st, localVersion: localVersion() });
+        break;
+      }
+      case 'applyUpdate': {
+        sendResponse(await trySelfReload());
         break;
       }
       case 'retry': {
@@ -1381,8 +1526,10 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 // 规则库并写回 proxy，这段同步 CPU 会把 popup 的 getState 挡住，是「点图标半天不出面板」
 // 的主因。现在先比对实际模式，一致就直接返回。
 chrome.alarms.create('zhilu-health', { periodInMinutes: 1 })
+  .then(() => chrome.alarms.create(UPDATE_ALARM, { periodInMinutes: 360 }))
   .then(() => applyStoredRules())
   .then(() => loadHostmap())
+  .then(() => loadUpdateStatus())
   // 先把状态灯点亮，再比对代理模式：图标绝不能依赖后面的 proxy 读写是否顺利
   .then(() => { refreshRouteBadge({ force: true }); return getCfg(); })
   .then(async (c) => {
@@ -1397,5 +1544,12 @@ chrome.alarms.create('zhilu-health', { periodInMinutes: 1 })
     if (!needForce && actual === expected && !lastError) return;   // 灯已在上一步点亮
     await apply(c);
     await chrome.storage.local.set({ pacRev: PAC_REV }).catch(() => {});
+  })
+  // 版本守卫：启动后自检一次；发现新版本就尝试自 reload（拿不到新代码则退化成手动提示）
+  .then(() => checkUpdate())
+  .then((st) => {
+    if (st && st.state === 'pending' && (st.level === 'forced' || (st.attempts || 0) === 0)) {
+      return trySelfReload();
+    }
   })
   .catch((e) => console.error('[智路] 冷启动失败:', e));

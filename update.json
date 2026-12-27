@@ -1,0 +1,11 @@
+{
+  "version": "2.1.0",
+  "releasedAt": "2026-12-27T02:56:35Z",
+  "channel": "stable",
+  "level": "optional",
+  "minSupported": "2.0.0",
+  "pacRev": "ip-first-2.0.0",
+  "notes": "v2.1.0 版本守卫：发现新版本工具栏打红点 + 面板提示条，点一下自动 reload；forced 逾期降级为全直连安全模式",
+  "forceReason": "",
+  "deadlineHours": 48
+}

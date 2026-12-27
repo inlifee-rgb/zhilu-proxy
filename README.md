@@ -121,10 +121,51 @@ IP 归属不靠猜，靠三层证据：
 
 ## 强制更新机制
 
+分两层，各管一段，别混在一起看：
+
+**① PAC 热更新（秒级，不用换文件）**
+
 `background.js` 里有 `PAC_REV` 常量（当前 `ip-first-2.0.0`）。扩展每次启动/更新都会把它和 `chrome.storage.local.pacRev` 对比：
 
 - 不一致 → 无条件重建 PAC 并写回 `proxy.settings`，旧 PAC 不会继续在浏览器里按老规则分流；
 - 一致 → 只比对代理模式，避免每次冷启动都重算 115KB 规则（这是「点图标半天不出面板」的老毛病）。
+
+**② 版本守卫（换了代码才需要）**
+
+Chrome 对「加载已解压的扩展程序」**既不会自动更新，也不会自动重载**，所以职责拆成两半：
+
+| 角色 | 谁做 | 做什么 |
+| --- | --- | --- |
+| 发现新版 | `background.js` | 每 6 小时拉一次 [`update.json`](update.json)，比 `manifest.version` |
+| 提示 | 工具栏图标 + 面板顶部横幅 | 有新版本 → 工具栏红点 + 黄条；`forced` → 红条并显示剩余小时数 |
+| 换文件 | `tools/zhilu-updater.ps1` | `git fetch --tags` → 取最新 tag → 本地改动备份到 `refs/zhilu-backup/<时间>` → 换到该 tag → 校验 manifest 与 tag 一致，不一致自动回滚 |
+| 让新代码生效 | `background.js` | 换完调 `chrome.runtime.reload()`，最多试 2 次；还不生效就退化成「请到 chrome://extensions 点一次 ↺」 |
+| 兜底 | `background.js` | `forced` 且超过 `deadlineHours` 仍没更新 → 安全模式：分流降级为**全部直连**（不改写你的配置，恢复更新即自动退出） |
+
+`update.json` 字段：
+
+```json
+{ "version": "2.1.0", "releasedAt": "2026-12-27T10:20:00Z", "channel": "stable",
+  "level": "optional", "minSupported": "2.0.0", "pacRev": "ip-first-2.0.0",
+  "notes": "...", "forceReason": "", "deadlineHours": 24 }
+```
+
+`level` 取值：`optional`（黄条，可忽略）/ `recommended`（黄条，催一下）/ `forced`（红条 + 逾期降级）。
+
+发版与更新命令（都在项目根目录跑）：
+
+```powershell
+# 发版：写 update.json + 提交 + 打 tag + 推送（推送自动走 127.0.0.1:7897 代理）
+powershell -ExecutionPolicy Bypass -File tools\release.ps1 -SetVersion 2.1.1 -Level optional -Notes "..."
+
+# 换文件：拉最新 tag 并换掉本地代码（-Track master 则跟 master 最新提交）
+powershell -ExecutionPolicy Bypass -File tools\zhilu-updater.ps1
+
+# 可选：装每 15 分钟自动检查的计划任务（不装就只能手动点 ↺ 或命令行跑上面那条）
+powershell -ExecutionPolicy Bypass -File tools\install-updater-task.ps1
+```
+
+更新器退出码：`0` 已最新 / `10` 已更新 / `3` 校验失败已回滚 / `1` 出错（日志在 `logs/updater.log`）。
 
 ## 隐私
 
@@ -139,6 +180,16 @@ IP 归属不靠猜，靠三层证据：
 - 出口探测用 Cloudflare trace，不限流、无需 API key；早期版本用的 ipinfo.io 因共享出口常被限流（HTTP 429）已弃用。
 
 ## 更新日志
+
+**v2.1.0 · 版本守卫（强制更新）**
+
+- 新增版本守卫：每 6 小时拉 `update.json` 比版本，有新版本时工具栏打红点、面板顶部出提示条。
+- 面板提示条可「立即更新」→ 扩展自己 `chrome.runtime.reload()`，最多试 2 次，不生效自动退化成手动点刷新。
+- 新增 `level: forced` 强制更新：逾期未更新进入安全模式（全直连），不会悄悄按老规则继续错判。
+- 新增 `tools/release.ps1`（写 update.json + 打 tag + 推送）、`tools/zhilu-updater.ps1`（git 换文件 + 校验 + 回滚）、`tools/install-updater-task.ps1`（可选计划任务）。
+
+
+
 
 **v2.0.0 · IP 归属优先**
 

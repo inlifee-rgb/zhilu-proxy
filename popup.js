@@ -168,6 +168,53 @@ const ICONS = {
   off: '<svg viewBox="0 0 24 24" fill="none"><path d="M7 12h10" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/><circle cx="12" cy="12" r="9" stroke="currentColor" stroke-width="1.8"/></svg>'
 };
 
+/* ── 更新提示条 ─────────────────────────────────────────────── */
+/* 只渲染后台已经判定出来的结论：有新版本 → 黄条；forced → 红条；
+ * 逾期进入安全模式 → 明确写"已降级全直连"，避免用户以为分流坏了。 */
+function renderUpdate(s) {
+  const bar = $('updateBar');
+  if (!bar) return;
+  const u = s && s.update;
+  const title = $('ubTitle'), sub = $('ubSub'), apply = $('ubApply'), how = $('ubHow');
+  const newer = !!(u && u.remote && u.state !== 'uptodate' && u.state !== 'checkfailed' && u.remote !== u.local);
+  if (!newer) { bar.hidden = true; return; }
+  const forced = u.level === 'forced';
+  bar.hidden = false;
+  bar.classList.toggle('is-forced', forced);
+  if (forced) {
+    title.textContent = '需要更新到 v' + u.remote;
+    const hours = Number(u.deadlineHours) || 24;
+    const left = Math.max(0, Math.ceil((hours * 3600e3 - (Date.now() - (u.firstSeenAt || Date.now()))) / 3600e3));
+    sub.textContent = (u.forceReason || '当前版本已不受支持') +
+      (s.safeMode ? ' · 已进入安全模式（全部直连）' : ' · 还剩 ' + left + ' 小时降级为全直连');
+  } else {
+    title.textContent = '发现新版本 v' + u.remote;
+    sub.textContent = u.notes || '建议更新到最新版本';
+  }
+  if (apply) apply.textContent = forced ? '立即更新' : '更新';
+  if (how) how.hidden = false;
+}
+
+async function applyUpdateNow() {
+  const sub = $('ubSub');
+  const btn = $('ubApply');
+  if (btn) btn.disabled = true;
+  const r = await send('applyUpdate');
+  if (r && r.ok) {
+    if (sub) sub.textContent = '正在重新加载扩展…（面板会自动关闭）';
+  } else {
+    if (sub) sub.textContent = (r && r.reason) || '自动更新未生效，请按「怎么做」手动处理';
+    if (btn) btn.disabled = false;
+  }
+}
+
+function showUpdateHowto() {
+  const sub = $('ubSub');
+  if (!sub) return;
+  sub.textContent = '方式一：powershell -ExecutionPolicy Bypass -File tools\\zhilu-updater.ps1（或等计划任务自动跑）；' +
+    '方式二：更新完到 chrome://extensions 点一次 ↺。';
+}
+
 function render(s) {
   state = s;
   const c = s.cfg;
@@ -217,6 +264,7 @@ function render(s) {
 
   movePill(true);    // 液态胶囊跟随 active 段；展开详情同步数据
   if (!$('detailLayer').hidden) fillDetail();
+  renderUpdate(s);   // 版本守卫：有新版本才出条，forced 变红
   writeCachedState(s);   // 供下次打开时同步出首屏
 }
 
@@ -687,6 +735,11 @@ if (updateRulesBtn) updateRulesBtn.addEventListener('click', async () => {
   }
 });
 $('ipRefreshBtn').addEventListener('click', loadIpInfo);
+
+// 更新提示条
+const ubApply = $('ubApply'), ubHow = $('ubHow');
+if (ubApply) ubApply.addEventListener('click', applyUpdateNow);
+if (ubHow) ubHow.addEventListener('click', showUpdateHowto);
 $('kernelScanBtn').addEventListener('click', loadKernel);
 $('detailOpenBtn').addEventListener('click', openDetail);
 document.querySelectorAll('[data-detail-close]').forEach((b) => {
