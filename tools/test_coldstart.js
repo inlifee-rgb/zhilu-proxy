@@ -8,6 +8,8 @@ const vm = require('vm');
 const path = require('path');
 
 const ROOT = path.resolve(__dirname, '..');
+// PAC_REV 必须和 background.js 一致，否则冷启动会判定为「规则过期」而重写 proxy
+const PAC_REV = ((fs.readFileSync(path.join(ROOT, 'background.js'), 'utf8').match(/PAC_REV = '([^']+)'/) || [])[1]) || '';
 
 function makeChrome(opts = {}) {
   const calls = { setIcon: [], proxySet: [], proxyGet: 0 };
@@ -129,7 +131,7 @@ function check(name, cond, detail) {
 async function main() {
   console.log('\n[场景 A] SW 冷启动 · 代理模式已一致（不应重写，但必须恢复状态灯）');
   {
-    const b = loadBackground({ actualMode: 'pac_script' });
+    const b = loadBackground({ actualMode: 'pac_script', store: { pacRev: PAC_REV } });
     await sleep(400);
     check('没有重复写 proxy', b.calls.proxySet.length === 0, 'proxySet=' + b.calls.proxySet.length);
     check('写了状态图标', b.calls.setIcon.length > 0, 'setIcon=' + JSON.stringify(b.calls.setIcon));

@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "智路 · 智能分流代理",
-  "version": "2.1.0",
+  "version": "2.1.1",
   "description": "先解析域名真实 IP，按 IP 归属分流：中国 IP 直连，确认境外才走代理；解析不出归属时默认直连，绝不盲目代理。由 Chrome 内置 PAC 接管，不依赖 Clash 的系统代理开关。",
   "minimum_chrome_version": "110",
   "permissions": [

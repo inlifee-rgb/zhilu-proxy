@@ -935,6 +935,8 @@ async function proxyAlive(cfg) {
 
 async function healthTick() {
   const cfg = await getCfg();
+  // 强制更新逾期进入安全模式时，cfg 已被 getCfg 改成 direct，这里必须在提前返回前把它真正下发
+  if (cfg._safeMode) await apply(cfg);
   if (!cfg.enabled || cfg.mode === 'direct') { missCount = 0; return; }
   const alive = await proxyAlive(cfg);
   if (!alive) {
@@ -1545,11 +1547,10 @@ chrome.alarms.create('zhilu-health', { periodInMinutes: 1 })
     await apply(c);
     await chrome.storage.local.set({ pacRev: PAC_REV }).catch(() => {});
   })
-  // 版本守卫：启动后自检一次；发现新版本就尝试自 reload（拿不到新代码则退化成手动提示）
+  // 版本守卫：启动后自检一次。只有 forced 才自动 reload（避免每次开浏览器白白重载一次），
+  // optional/recommended 只亮角标 + 面板提示条，由用户点「立即更新」触发。
   .then(() => checkUpdate())
   .then((st) => {
-    if (st && st.state === 'pending' && (st.level === 'forced' || (st.attempts || 0) === 0)) {
-      return trySelfReload();
-    }
+    if (st && st.state === 'pending' && st.level === 'forced') return trySelfReload();
   })
   .catch((e) => console.error('[智路] 冷启动失败:', e));

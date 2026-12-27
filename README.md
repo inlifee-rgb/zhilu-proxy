@@ -209,6 +209,7 @@ powershell -ExecutionPolicy Bypass -File tools\install-updater-task.ps1
 ```bash
 node tools/test_pac.js                     # PAC 判定 + IP 归属 + API 签名 + 出口探测 + 内核识别 全量回归
 node tools/probe_ownership.js www.kuaishou.com www.google.com   # 拿真实 DoH 结果核对某个域名怎么分流
+node tools/test_update.js                   # 版本守卫：update.json 级别判定 / 逾期安全模式 / 自 reload 次数上限
 node tools/test_roam.js                    # 智路猫跨卡片斜跳：蓄力/上抛/落点贴边/轮换/不回弹/避让 dock
 node tools/test_effects.js                 # 五种动效：液态胶囊/聚光标尺/详情展开/dock 联动
 python tools/build_cn_data.py tools/apnic-cn-lines.txt   # 由 APNIC 原始数据重新生成 data-cn.js
