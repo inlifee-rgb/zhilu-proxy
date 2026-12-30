@@ -1,11 +1,11 @@
 {
-  "version": "2.1.1",
-  "releasedAt": "2026-12-27T02:59:26Z",
+  "version": "2.1.2",
+  "releasedAt": "2026-12-30T06:46:44Z",
   "channel": "stable",
   "level": "optional",
   "minSupported": "2.0.0",
   "pacRev": "ip-first-2.0.0",
-  "notes": "v2.1.1 强制更新：版本守卫（工具栏红点 + 面板提示条 + 一键自 reload）、forced 逾期降级全直连安全模式；新增 test_update 回归",
+  "notes": "健康裁决修正：分流模式为直连、或 Chrome 实际代理模式与配置不一致时不再显示分流正常，改为明确告警",
   "forceReason": "",
-  "deadlineHours": 48
+  "deadlineHours": 24
 }

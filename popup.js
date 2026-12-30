@@ -146,6 +146,12 @@ function verdict(s) {
       sub: '请允许「更改代理设置」· 点 › 诊断'
     };
   }
+  if (c.mode === 'direct') {
+    return {
+      kind: 'warn', chip: '直连模式', title: '已切到直连 · 境外站点不走代理',
+      sub: '分流模式停在「直连」· 点 › 切回「智能分流」'
+    };
+  }
   if (s.offline) {
     return {
       kind: 'warn', chip: '已降级', title: '代理离线 · 临时直连',
@@ -156,6 +162,14 @@ function verdict(s) {
     return {
       kind: 'warn', chip: '端口异常', title: '代理端口未响应',
       sub: '分流规则仍生效 · 端口 ' + c.proxyPort + ' 连不上'
+    };
+  }
+  const wantMode = c.mode === 'allproxy' ? 'fixed_servers' : 'pac_script';
+  if (s.actual && s.actual !== wantMode) {
+    return {
+      kind: 'warn', chip: '未生效',
+      title: '代理未生效 · Chrome 实际是' + (MODE_TEXT[s.actual] || s.actual),
+      sub: '配置为「' + (MODE_TEXT[wantMode] || wantMode) + '」· 点 › 诊断并重试'
     };
   }
   return { kind: 'ok', chip: '运行中', title: '分流正常', sub: 'Chrome 流量已由扩展接管' };
